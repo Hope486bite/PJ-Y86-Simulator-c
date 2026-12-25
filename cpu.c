@@ -8,42 +8,160 @@ void fetch(CPU *cpu)
     cpu->icode = (int)(byte0 >> 4);
     cpu->ifun = (int)(byte0 & 15);
 
-    /* TODO: 校验指令和寄存器编码，处理 halt，读取寄存器字节和立即数，计算 valP。
-       完成实现后删除下面的占位状态。 */
-    cpu->stat = INS;
+    if (cpu->icode > I_POPQ) {
+        cpu->stat = INS;
+        return;
+    }
+    if (cpu->icode == I_HALT) {
+        cpu->valP = cpu->pc + 1;
+        cpu->stat = HLT;
+        return;
+    }
+
+    cpu->rA = RNONE;
+    cpu->rB = RNONE;
+    cpu->valC = 0;
+    uint64_t next_pc = cpu->pc + 1;
+
+    int need_reg = cpu->icode == I_RRMOVQ || cpu->icode == I_IRMOVQ ||
+                   cpu->icode == I_RMMOVQ || cpu->icode == I_MRMOVQ ||
+                   cpu->icode == I_ALU || cpu->icode == I_PUSHQ ||
+                   cpu->icode == I_POPQ;
+    if (need_reg) {
+        uint64_t reg_byte = read_mem(cpu, next_pc, 1);
+        if (cpu->stat != AOK) return;
+        cpu->rA = (int)(reg_byte >> 4);
+        cpu->rB = (int)(reg_byte & 15);
+        next_pc++;
+    }
+
+    int need_valC = cpu->icode == I_IRMOVQ || cpu->icode == I_RMMOVQ ||
+                    cpu->icode == I_MRMOVQ || cpu->icode == I_JMP ||
+                    cpu->icode == I_CALL;
+    if (need_valC) {
+        cpu->valC = read_mem(cpu, next_pc, 8);
+        if (cpu->stat != AOK) return;
+        next_pc += 8;
+    }
+
+    cpu->valP = next_pc;
 }
 
 void decode(CPU *cpu)
 {
-    /* TODO: 根据指令选择源寄存器，将读取的值写入 valA 和 valB。
-       栈操作隐式使用 RSP，RNONE 对应的值为 0。 */
-    (void)cpu;
+    int srcA = RNONE;
+    int srcB = RNONE;
+
+    if (cpu->icode == I_RRMOVQ || cpu->icode == I_RMMOVQ || cpu->icode == I_ALU)
+        srcA = cpu->rA;
+    if (cpu->icode == I_RMMOVQ || cpu->icode == I_MRMOVQ || cpu->icode == I_ALU)
+        srcB = cpu->rB;
+    if (cpu->icode == I_PUSHQ) {
+        srcA = cpu->rA;
+        srcB = RSP;
+    }
+    if (cpu->icode == I_POPQ || cpu->icode == I_RET) {
+        srcA = RSP;
+        srcB = RSP;
+    }
+    if (cpu->icode == I_CALL) srcB = RSP;
+
+    cpu->valA = srcA != RNONE ? cpu->reg[srcA] : 0;
+    cpu->valB = srcB != RNONE ? cpu->reg[srcB] : 0;
 }
 
 void execute(CPU *cpu)
 {
-    /* TODO: 选择 ALU 操作数并计算 valE。OPq 更新 ZF、SF、OF。
-       条件传送和跳转使用 check_cond 计算 cnd。使用无符号运算实现 64 位回绕。 */
-    cpu->valE = 0;
-    cpu->cnd = 0;
+    uint64_t aluA = 0;
+    uint64_t aluB = 0;
+    int alufun = 0;
+
+    if (cpu->icode == I_IRMOVQ) {
+        aluA = cpu->valC;
+    } else if (cpu->icode == I_RRMOVQ || cpu->icode == I_ALU) {
+        aluA = cpu->valA;
+        aluB = cpu->icode == I_ALU ? cpu->valB : 0;
+        if (cpu->icode == I_ALU) alufun = cpu->ifun;
+    } else if (cpu->icode == I_RMMOVQ || cpu->icode == I_MRMOVQ) {
+        aluA = cpu->valC;
+        aluB = cpu->valB;
+    } else if (cpu->icode == I_CALL || cpu->icode == I_PUSHQ) {
+        aluA = cpu->valB;
+        aluB = (uint64_t)-8;
+    } else if (cpu->icode == I_RET || cpu->icode == I_POPQ) {
+        aluA = cpu->valB;
+        aluB = 8;
+    }
+
+    if (cpu->icode != I_ALU) {
+        cpu->valE = aluA + aluB;
+    } else {
+        const uint64_t sign_bit = UINT64_C(1) << 63;
+        uint64_t result = 0;
+        int overflow = 0;
+
+        if (alufun == 0) {
+            result = aluA + aluB;
+            overflow = (~(aluA ^ aluB) & (aluA ^ result) & sign_bit) != 0;
+        } else if (alufun == 1) {
+            uint64_t a = aluB;
+            uint64_t b = aluA;
+            result = a - b;
+            overflow = ((a ^ b) & (a ^ result) & sign_bit) != 0;
+        } else if (alufun == 2) {
+            result = aluA & aluB;
+        } else {
+            result = aluA ^ aluB;
+        }
+
+        cpu->valE = result;
+        cpu->zf = result == 0;
+        cpu->sf = (result & sign_bit) != 0;
+        cpu->of = overflow;
+    }
+
+    if (cpu->icode == I_JMP || cpu->icode == I_RRMOVQ)
+        cpu->cnd = check_cond(cpu, cpu->ifun);
 }
 
 void memory_stage(CPU *cpu)
 {
-    /* TODO: 根据指令访问内存。pushq 写入 valA，call 写入 valP。
-       读取操作将结果写入 valM，使用 read_mem 和 write_mem 检查地址。 */
-    cpu->valM = 0;
+    if (cpu->icode == I_RMMOVQ || cpu->icode == I_PUSHQ || cpu->icode == I_CALL) {
+        uint64_t data = cpu->icode == I_CALL ? cpu->valP : cpu->valA;
+        write_mem(cpu, cpu->valE, 8, data);
+    } else if (cpu->icode == I_MRMOVQ || cpu->icode == I_POPQ || cpu->icode == I_RET) {
+        uint64_t addr = cpu->icode == I_MRMOVQ ? cpu->valE : cpu->valA;
+        cpu->valM = read_mem(cpu, addr, 8);
+    }
 }
 
 void write_back(CPU *cpu)
 {
-    /* TODO: 选择 dstE、dstM 并写入寄存器。
-       若两者均为 RSP，valM 应覆盖 valE。 */
-    (void)cpu;
+    int dstE = RNONE;
+    int dstM = RNONE;
+
+    if (cpu->icode == I_RRMOVQ || cpu->icode == I_IRMOVQ || cpu->icode == I_ALU)
+        dstE = cpu->rB;
+    else if (cpu->icode == I_CALL || cpu->icode == I_PUSHQ ||
+             cpu->icode == I_RET || cpu->icode == I_POPQ)
+        dstE = RSP;
+
+    if (cpu->icode == I_RRMOVQ && !cpu->cnd) dstE = RNONE;
+    if (cpu->icode == I_MRMOVQ || cpu->icode == I_POPQ) dstM = cpu->rA;
+
+    if (dstE != RNONE) cpu->reg[dstE] = cpu->valE;
+    if (dstM != RNONE) cpu->reg[dstM] = cpu->valM;
 }
 
 void update_pc(CPU *cpu)
 {
-    /* TODO: 按 call、条件跳转、ret 或顺序执行选择下一条指令的地址。 */
-    (void)cpu;
+    if (cpu->icode == I_CALL) {
+        cpu->pc = cpu->valC;
+    } else if (cpu->icode == I_RET) {
+        cpu->pc = cpu->valM;
+    } else if (cpu->icode == I_JMP && cpu->cnd) {
+        cpu->pc = cpu->valC;
+    } else {
+        cpu->pc = cpu->valP;
+    }
 }
